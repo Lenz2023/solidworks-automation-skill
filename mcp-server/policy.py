@@ -63,6 +63,7 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_new_document",
     "solidworks_create_basic_part",
     "solidworks_sketch_and_extrude",
+    "solidworks_sketch_profile",
     "solidworks_revolve",
     "solidworks_fillet",
     "solidworks_chamfer",
@@ -87,6 +88,7 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_set_custom_properties",
     "solidworks_export_assembly_bom",
     "solidworks_review_active",
+    "solidworks_capture_view",
     "solidworks_generate_drawing",
     "solidworks_review_drawing",
     "solidworks_create_hole_feature",
@@ -134,7 +136,7 @@ _EFFECTS: dict[str, Effect] = {
 # 这些工具在执行时读取活动文档，现有审批记录无法绑定该文档身份。
 # 服务端审批模式下在可靠的文档身份快照和持锁复核实现前必须拒绝执行。
 _ACTIVE_DOCUMENT_WRITES: frozenset[str] = frozenset({
-    "solidworks_sketch_and_extrude", "solidworks_revolve", "solidworks_fillet",
+    "solidworks_sketch_and_extrude", "solidworks_sketch_profile", "solidworks_revolve", "solidworks_fillet",
     "solidworks_chamfer", "solidworks_shell", "solidworks_pattern", "solidworks_mirror_feature",
     "solidworks_document_units", "solidworks_add_component", "solidworks_set_component_fixed",
     "solidworks_save_document", "solidworks_close_documents", "solidworks_add_coincident_mate",
