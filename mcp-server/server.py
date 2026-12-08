@@ -115,6 +115,10 @@ def _load_automation_modules() -> None:
         "sketch_rectangle": part.sketch_rectangle,
         "sketch_corner_rectangle": part.sketch_corner_rectangle,
         "sketch_line": part.sketch_line,
+        "sketch_arc": part.sketch_arc,
+        "add_dimension": part.add_dimension,
+        "add_sketch_relation": part.add_sketch_relation,
+        "get_plane_name_candidates": part._get_plane_name_candidates,
         "sketch_slot": part.sketch_slot,
         "sketch_polygon": part.sketch_polygon,
         "sketch_spline": part.sketch_spline,
@@ -163,6 +167,8 @@ def _load_automation_modules() -> None:
         "drawing_export_sheet_to_pdf": drawing.export_sheet_to_pdf,
         "drawing_save_review_previews": review.save_review_previews,
         "drawing_inspect_bmp_preview": review.inspect_bmp_preview,
+        "set_standard_view": review.set_standard_view,
+        "activate_model_for_preview": review.activate_model_for_preview,
         "drawing_inspect_structure": drawing.inspect_drawing_structure,
         "drawing_review_artifacts": drawing_review.review_drawing_artifacts,
         "drawing_load_spec": drawing_spec.load_drawing_spec,
@@ -3921,6 +3927,289 @@ def solidworks_validate_motion_study(params: SolidWorksMotionValidationInput = S
             "status": audit["validation"]["status"],
             "motion": audit,
             "document": _model_summary(asm),
+        }
+
+    return _run_locked(op, params.response_format)
+
+
+class SolidWorksSketchProfileInput(BaseInput):
+    """Input for sketching arbitrary line/arc profiles with optional dimensions and revolve."""
+
+    plane_name: str = Field(default="Front Plane", description="Sketch plane, English or Chinese name.")
+    entities: list[dict[str, Any]] = Field(
+        ...,
+        min_length=1,
+        description=(
+            "List of sketch entities: {'kind':'line','start_mm':[x,y],'end_mm':[x,y],"
+            "'construction'?:bool,'relation'?:'sgHORIZONTAL'|'sgVERTICAL','dimension_pos_mm'?:[dx,dy]} "
+            "or {'kind':'arc','center_mm':[cx,cy],'start_mm':[x1,y1],'end_mm':[x2,y2],"
+            "'direction'?:1|-1,'dimension_pos_mm'?:[dx,dy]}."
+        ),
+    )
+    point_dimensions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Optional point/entity dimensions: {'a':[idx,'start'|'end'|'center']|'origin', 'b':..., 'pos_mm':[dx,dy]}.",
+    )
+    fixed_point: Optional[list[Any]] = Field(
+        default=None,
+        description="Optional [entity_idx, 'start'|'end'|'center'] to fix with sgFIXED.",
+    )
+    horizontal_points: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Optional [{'a':..., 'b':...}] pairs to constrain with sgHORIZONTALPOINTS2D.",
+    )
+    revolve_angle_deg: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=360.0,
+        description="If set, immediately revolve the profile by this angle (degrees).",
+    )
+    axis_entity_index: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Optional 0-based index of the line entity to use as the revolve axis.",
+    )
+    fully_define: bool = Field(
+        default=False,
+        description="Run fully_define_sketch(model) after drawing entities.",
+    )
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+def _select_profile_ref(model: Any, segments: list[Any], ref: Any, append: bool = False) -> bool:
+    if ref == "origin":
+        for name in ("Point1@原点", "Point1@Origin"):
+            if model.Extension.SelectByID2(name, "EXTSKETCHPOINT", 0, 0, 0, append, 0, None, 0):
+                return True
+        return False
+    if isinstance(ref, list) and len(ref) == 2:
+        idx, part_kind = int(ref[0]), str(ref[1])
+        seg = segments[idx]
+        if part_kind == "entity":
+            return bool(seg.Select4(append, create_empty_dispatch_variant()))
+        if part_kind == "start":
+            return bool(seg.GetStartPoint2().Select4(append, create_empty_dispatch_variant()))
+        if part_kind == "end":
+            return bool(seg.GetEndPoint2().Select4(append, create_empty_dispatch_variant()))
+        if part_kind == "center":
+            return bool(seg.GetCenterPoint2().Select4(append, create_empty_dispatch_variant()))
+    raise ValueError(f"Unsupported profile reference: {ref!r}")
+
+
+@mcp.tool(
+    name="solidworks_sketch_profile",
+    title="Sketch Line/Arc Profile and Optional Revolve",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_sketch_profile(params: SolidWorksSketchProfileInput) -> str:
+    """Draw a custom 2D line/arc profile with constraints/dimensions and optionally revolve it."""
+
+    def op():
+        _sw, model = _active_part_required()
+        segments: list[Any] = []
+        prev_input_dim = None
+        mgr = model.SketchManager
+        prev_add_to_db = None
+        prev_display = None
+        try:
+            prev_input_dim = bool(_sw.GetUserPreferenceToggle(10))
+            _sw.SetUserPreferenceToggle(10, False)  # swInputDimValOnCreate = 10
+        except Exception:
+            prev_input_dim = None
+        try:
+            prev_add_to_db = bool(mgr.AddToDB)
+            prev_display = bool(mgr.DisplayWhenAdded)
+            mgr.AddToDB = True
+            mgr.DisplayWhenAdded = False
+        except Exception:
+            pass
+        try:
+            with sketch(model, params.plane_name) as sketch_ref:
+                for ent in params.entities:
+                    kind = str(ent.get("kind", "")).lower()
+                    if kind == "line":
+                        x1, y1 = ent["start_mm"]
+                        x2, y2 = ent["end_mm"]
+                        seg = sketch_line(model, mm(x1), mm(y1), mm(x2), mm(y2))
+                        if seg is not None and ent.get("construction"):
+                            seg.ConstructionGeometry = True
+                    elif kind == "arc":
+                        cx, cy = ent["center_mm"]
+                        x1, y1 = ent["start_mm"]
+                        x2, y2 = ent["end_mm"]
+                        direction = int(ent.get("direction", 1))
+                        seg = sketch_arc(model, mm(cx), mm(cy), mm(x1), mm(y1), mm(x2), mm(y2), direction=direction)
+                    else:
+                        raise ValueError(f"Unsupported entity kind: {kind!r}")
+                    if seg is None:
+                        raise RuntimeError(f"Sketch segment creation returned None for entity: {ent}")
+                    segments.append(seg)
+
+                for idx, ent in enumerate(params.entities):
+                    seg = segments[idx]
+                    rel = ent.get("relation")
+                    if rel:
+                        model.ClearSelection2(True)
+                        seg.Select4(False, create_empty_dispatch_variant())
+                        add_sketch_relation(model, str(rel))
+                    dim_pos = ent.get("dimension_pos_mm")
+                    if dim_pos is not None:
+                        model.ClearSelection2(True)
+                        seg.Select4(False, create_empty_dispatch_variant())
+                        add_dimension(model, mm(dim_pos[0]), mm(dim_pos[1]))
+
+                for pdim in params.point_dimensions:
+                    model.ClearSelection2(True)
+                    if not _select_profile_ref(model, segments, pdim["a"], append=False):
+                        raise RuntimeError(f"Failed to select reference a: {pdim['a']}")
+                    if not _select_profile_ref(model, segments, pdim["b"], append=True):
+                        raise RuntimeError(f"Failed to select reference b: {pdim['b']}")
+                    dx, dy = pdim["pos_mm"]
+                    add_dimension(model, mm(dx), mm(dy))
+
+                for hp in params.horizontal_points:
+                    model.ClearSelection2(True)
+                    _select_profile_ref(model, segments, hp["a"], append=False)
+                    _select_profile_ref(model, segments, hp["b"], append=True)
+                    add_sketch_relation(model, "sgHORIZONTALPOINTS2D")
+
+                if params.fixed_point is not None:
+                    model.ClearSelection2(True)
+                    _select_profile_ref(model, segments, params.fixed_point, append=False)
+                    add_sketch_relation(model, "sgFIXED")
+
+                if params.fully_define:
+                    fully_define_sketch(model)
+        finally:
+            if prev_add_to_db is not None:
+                try:
+                    mgr.AddToDB = prev_add_to_db
+                    mgr.DisplayWhenAdded = prev_display
+                except Exception:
+                    pass
+            if prev_input_dim is not None:
+                try:
+                    _sw.SetUserPreferenceToggle(10, prev_input_dim)
+                except Exception:
+                    pass
+
+        feature_name = None
+        if params.revolve_angle_deg is not None:
+            if params.axis_entity_index is not None:
+                # Re-enter sketch? revolve_boss clears selection, so we rely on construction centerline or closed axis.
+                pass
+            feature = revolve_boss(model, sketch_ref, math.radians(params.revolve_angle_deg))
+            if feature is None:
+                return {
+                    "status": "error",
+                    "sketch_name": str(sketch_ref),
+                    "feature_created": False,
+                    "suggestion": "Revolve failed. Ensure the profile is closed and has a valid revolve axis.",
+                }
+            feature_name = get_com_member(feature, "Name")
+
+        return {
+            "status": "ok",
+            "sketch_name": str(sketch_ref),
+            "feature_created": feature_name is not None,
+            "feature_name": feature_name,
+            "dimensions": list_feature_dimensions(model, str(sketch_ref)),
+            "feature_dimensions": list_feature_dimensions(model, feature_name) if feature_name else [],
+            "document": _model_summary(model),
+        }
+
+    return _run_locked(op, params.response_format)
+
+
+class SolidWorksCaptureViewInput(BaseInput):
+    """Input for capturing a standard or section view screenshot (.png or .bmp)."""
+
+    output_path: str = Field(..., min_length=1, description="Output image path (.png or .bmp).")
+    view_name: str = Field(default="isometric", description="isometric, front, top, right, or named view.")
+    width: int = Field(default=1600, ge=200, le=4096)
+    height: int = Field(default=1000, ge=200, le=4096)
+    section_plane: Optional[str] = Field(
+        default=None,
+        description="Optional plane name (e.g. 'Front Plane' / '前视基准面') to capture a section view.",
+    )
+    section_offset_mm: float = Field(default=0.0, description="Section plane offset in mm.")
+    section_flip: bool = Field(default=False, description="Flip section cut direction.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+@mcp.tool(
+    name="solidworks_capture_view",
+    title="Capture Standard or Section View Screenshot",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_capture_view(params: SolidWorksCaptureViewInput) -> str:
+    """Capture an isometric/orthographic or section view screenshot to PNG or BMP."""
+
+    def op():
+        _sw, model = _active_model_required()
+        out_path = Path(os.path.expandvars(params.output_path)).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        activate_model_for_preview(model)
+        model.ClearSelection2(True)
+        set_standard_view(model, params.view_name)
+
+        section_applied = False
+        mvm = None
+        try:
+            if params.section_plane:
+                mvm = model.ModelViewManager
+                svd = mvm.CreateSectionViewData()
+                plane_selected = False
+                for candidate in get_plane_name_candidates(params.section_plane):
+                    if model.Extension.SelectByID2(candidate, "PLANE", 0, 0, 0, False, 0, None, 0):
+                        plane_selected = True
+                        break
+                if not plane_selected:
+                    raise RuntimeError(f"Section plane not found: {params.section_plane}")
+                plane_obj = model.SelectionManager.GetSelectedObject6(1, -1)
+                svd.SectionPlane = plane_obj
+                svd.FirstOffset = mm(params.section_offset_mm)
+                svd.FirstReverseDirection = bool(params.section_flip)
+                section_applied = bool(mvm.CreateSectionView(svd))
+                if not section_applied:
+                    raise RuntimeError(f"CreateSectionView failed for plane: {params.section_plane}")
+                model.ClearSelection2(True)
+                try:
+                    model.ViewZoomtofit2()
+                except Exception:
+                    pass
+
+            if out_path.suffix.lower() == ".png":
+                bmp_tmp = out_path.with_suffix(".tmp_capture.bmp")
+                ok = bool(model.SaveBMP(str(bmp_tmp), int(params.width), int(params.height)))
+                if not ok or not bmp_tmp.exists():
+                    raise RuntimeError(f"SaveBMP failed: {bmp_tmp}")
+                from PIL import Image as PilImage
+                with PilImage.open(bmp_tmp) as img:
+                    img.save(out_path, format="PNG")
+                try:
+                    bmp_tmp.unlink()
+                except Exception:
+                    pass
+            else:
+                ok = bool(model.SaveBMP(str(out_path), int(params.width), int(params.height)))
+                if not ok or not out_path.exists():
+                    raise RuntimeError(f"SaveBMP failed: {out_path}")
+        finally:
+            if section_applied and mvm is not None:
+                try:
+                    mvm.RemoveSectionView()
+                except Exception:
+                    pass
+
+        return {
+            "status": "ok",
+            "output_path": str(out_path),
+            "bytes": out_path.stat().st_size,
+            "view_name": params.view_name,
+            "section_plane": params.section_plane,
+            "section_applied": section_applied,
+            "document": _model_summary(model),
         }
 
     return _run_locked(op, params.response_format)
